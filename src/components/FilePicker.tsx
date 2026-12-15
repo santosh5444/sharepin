@@ -6,6 +6,50 @@ interface FilePickerProps {
   disabled?: boolean;
 }
 
+async function readAllEntriesFromDirectory(dirEntry: any): Promise<any[]> {
+  const reader = dirEntry.createReader();
+  const entries: any[] = [];
+
+  // readEntries may return batches of 100 on Chromium
+  while (true) {
+    const batch = await new Promise<any[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject);
+    });
+    if (!batch || batch.length === 0) break;
+    entries.push(...batch);
+  }
+  return entries;
+}
+
+async function collectFilesFromEntry(entry: any, prefix = ''): Promise<File[]> {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => {
+      entry.file(resolve, reject);
+    });
+    const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+    if (prefix) {
+      try {
+        Object.defineProperty(file, 'webkitRelativePath', {
+          value: relPath,
+          configurable: true,
+        });
+      } catch {}
+    }
+    return [file];
+  }
+
+  if (entry.isDirectory) {
+    const subEntries = await readAllEntriesFromDirectory(entry);
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const nested = await Promise.all(
+      subEntries.map((child) => collectFilesFromEntry(child, nextPrefix))
+    );
+    return nested.flat();
+  }
+
+  return [];
+}
+
 export const FilePicker: React.FC<FilePickerProps> = ({ onFilesSelected, disabled = false }) => {
   const [isDragOver, setIsDragOver] = useState(false);
   const [folderSupported, setFolderSupported] = useState(true);
@@ -13,7 +57,6 @@ export const FilePicker: React.FC<FilePickerProps> = ({ onFilesSelected, disable
   const folderInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    // Detect folder upload support in current browser
     const input = document.createElement('input');
     setFolderSupported('webkitdirectory' in input || 'directory' in input);
   }, []);
@@ -30,23 +73,38 @@ export const FilePicker: React.FC<FilePickerProps> = ({ onFilesSelected, disable
     setIsDragOver(false);
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragOver(false);
     if (disabled) return;
 
+    const items = e.dataTransfer.items;
+    if (items && items.length > 0 && typeof items[0]?.webkitGetAsEntry === 'function') {
+      const entries: any[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const entry = items[i]?.webkitGetAsEntry();
+        if (entry) entries.push(entry);
+      }
+      if (entries.length > 0) {
+        const collected = (
+          await Promise.all(entries.map((entry) => collectFilesFromEntry(entry)))
+        ).flat();
+        if (collected.length > 0) {
+          onFilesSelected(collected);
+          return;
+        }
+      }
+    }
+
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const filesArray = Array.from(e.dataTransfer.files);
-      onFilesSelected(filesArray);
+      onFilesSelected(Array.from(e.dataTransfer.files));
     }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      const filesArray = Array.from(e.target.files);
-      onFilesSelected(filesArray);
-      // Reset input value so same files can be re-selected if removed
+      onFilesSelected(Array.from(e.target.files));
       e.target.value = '';
     }
   };
@@ -57,10 +115,10 @@ export const FilePicker: React.FC<FilePickerProps> = ({ onFilesSelected, disable
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        className={`relative border-2 border-dashed rounded-2xl p-6 sm:p-10 text-center transition-all ${
+        className={`relative border-2 border-dashed rounded-3xl p-7 sm:p-10 text-center transition-all duration-200 ${
           isDragOver
-            ? 'border-brand-500 bg-brand-50/50 scale-[1.01]'
-            : 'border-slate-200 bg-slate-50/50 hover:bg-slate-50 hover:border-slate-300'
+            ? 'border-brand-500 bg-brand-50/70 dark:bg-brand-950/40 scale-[1.01] shadow-lg shadow-brand-500/10'
+            : 'border-slate-200 dark:border-slate-700/80 bg-white/80 dark:bg-slate-900/70 hover:bg-white dark:hover:bg-slate-900 hover:border-brand-300 dark:hover:border-brand-700'
         } ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
         onClick={() => !disabled && fileInputRef.current?.click()}
       >
@@ -85,32 +143,36 @@ export const FilePicker: React.FC<FilePickerProps> = ({ onFilesSelected, disable
           disabled={disabled}
         />
 
-        <div className="flex flex-col items-center justify-center space-y-3">
-          <div className="w-14 h-14 rounded-2xl bg-brand-100 text-brand-600 flex items-center justify-center">
+        <div className="flex flex-col items-center justify-center space-y-3.5">
+          <div className={`w-16 h-16 rounded-2xl flex items-center justify-center transition-transform ${
+            isDragOver
+              ? 'bg-brand-600 text-white scale-110'
+              : 'bg-gradient-to-br from-brand-50 to-sky-100 dark:from-brand-950 dark:to-sky-900/60 text-brand-600 dark:text-brand-400'
+          }`}>
             <UploadCloud className="w-8 h-8" />
           </div>
 
           <div>
-            <p className="text-base sm:text-lg font-semibold text-slate-800">
-              Drag and drop files here, or{' '}
-              <span className="text-brand-600 underline underline-offset-2">browse</span>
+            <p className="text-base sm:text-lg font-bold text-slate-800 dark:text-slate-100">
+              Drag & drop files or folders here, or{' '}
+              <span className="text-brand-600 dark:text-brand-400 underline underline-offset-4">browse</span>
             </p>
-            <p className="text-xs sm:text-sm text-slate-500 mt-1">
-              Any file type • Streamed in chunks • Direct device-to-device
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+              Multi-GB ready • 4× parallel P2P streaming • Zero size limits
             </p>
           </div>
 
           <div
-            className="flex items-center space-x-3 pt-2"
+            className="flex flex-wrap items-center justify-center gap-3 pt-2"
             onClick={(e) => e.stopPropagation()}
           >
             <button
               type="button"
               disabled={disabled}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center space-x-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-xl bg-white border border-slate-200 shadow-sm text-slate-700 hover:bg-slate-50 hover:border-slate-300 active:scale-95 transition"
+              className="inline-flex items-center space-x-2 px-4 py-2.5 text-xs sm:text-sm font-semibold rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-brand-300 dark:hover:border-brand-600 active:scale-95 transition"
             >
-              <FilePlus className="w-4 h-4 text-brand-600" />
+              <FilePlus className="w-4 h-4 text-brand-600 dark:text-brand-400" />
               <span>Select Files</span>
             </button>
 
@@ -119,9 +181,9 @@ export const FilePicker: React.FC<FilePickerProps> = ({ onFilesSelected, disable
                 type="button"
                 disabled={disabled}
                 onClick={() => folderInputRef.current?.click()}
-                className="inline-flex items-center space-x-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium rounded-xl bg-white border border-slate-200 shadow-sm text-slate-700 hover:bg-slate-50 hover:border-slate-300 active:scale-95 transition"
+                className="inline-flex items-center space-x-2 px-4 py-2.5 text-xs sm:text-sm font-semibold rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-sm text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-amber-300 dark:hover:border-amber-600 active:scale-95 transition"
               >
-                <FolderUp className="w-4 h-4 text-amber-600" />
+                <FolderUp className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                 <span>Select Folder</span>
               </button>
             ) : (

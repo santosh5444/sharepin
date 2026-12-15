@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
-import { FileTransferService, TransferTransport } from '../services/fileTransfer';
+import { FileTransferService, FileTransferOptions, TransferTransport } from '../services/fileTransfer';
 import { TransferManifest, TransferProgress, FileMetadata, DEFAULT_CHUNK_SIZE } from '../types/transfer';
+import { cleanupStaleOpfsTempFiles, DirectSavePlan } from '../utils/fileSink';
 
 export interface CompletedFileItem {
   name: string;
@@ -9,9 +10,13 @@ export interface CompletedFileItem {
   type: string;
   blob: Blob;
   sha256?: string;
+  savedDirectly?: boolean;
 }
 
-export function useFileTransfer(transport: TransferTransport | null) {
+export function useFileTransfer(
+  transport: TransferTransport | TransferTransport[] | null,
+  options: { maxMessageSize?: number } = {}
+) {
   const [progress, setProgress] = useState<TransferProgress | undefined>(undefined);
   const [manifest, setManifest] = useState<TransferManifest | null>(null);
   const [receivedFiles, setReceivedFiles] = useState<CompletedFileItem[]>([]);
@@ -25,7 +30,7 @@ export function useFileTransfer(transport: TransferTransport | null) {
       const f = files[i]!;
       totalBytes += f.size;
       const chunkCount = Math.ceil(f.size / DEFAULT_CHUNK_SIZE) || 1;
-      
+
       fileMetas.push({
         id: crypto.randomUUID(),
         name: f.name,
@@ -49,50 +54,81 @@ export function useFileTransfer(transport: TransferTransport | null) {
     return newManifest;
   }, []);
 
-  const startSending = useCallback(async (files: File[]) => {
-    if (!transport) throw new Error('Transfer transport is not open');
+  const addLane = useCallback((lane: TransferTransport) => {
+    transferServiceRef.current?.addLane(lane);
+  }, []);
 
-    const service = new FileTransferService(transport);
+  const startSending = useCallback(async (files: File[]) => {
+    if (!transport || (Array.isArray(transport) && transport.length === 0)) {
+      throw new Error('Transfer transport is not open');
+    }
+
+    const service = new FileTransferService(transport, {
+      maxMessageSize: options.maxMessageSize,
+    });
     transferServiceRef.current = service;
 
     await service.sendFiles(files, (p) => {
       setProgress({ ...p });
     });
-  }, [transport]);
+  }, [transport, options.maxMessageSize]);
 
-  const startReceiving = useCallback(async (incomingManifest: TransferManifest) => {
-    if (!transport) throw new Error('Transfer transport is not open');
-
-    const service = new FileTransferService(transport);
-    transferServiceRef.current = service;
-
-    await service.receiveFiles(
-      incomingManifest,
-      (p) => {
-        setProgress({ ...p });
-      },
-      (_fileIndex, metadata, blob) => {
-        // Collect into receivedFiles list for ZIP & inline preview
-        setReceivedFiles((prev) => [
-          ...prev,
-          {
-            name: metadata.name,
-            path: metadata.path,
-            size: metadata.size,
-            type: metadata.type,
-            blob,
-            sha256: metadata.sha256,
-          },
-        ]);
-        // Trigger direct download
-        FileTransferService.triggerDownload(blob, metadata.name);
+  const startReceiving = useCallback(
+    async (incomingManifest: TransferManifest, directSavePlan?: DirectSavePlan | null) => {
+      if (!transport || (Array.isArray(transport) && transport.length === 0)) {
+        throw new Error('Transfer transport is not open');
       }
-    );
-  }, [transport]);
+
+      // Clean up any orphaned temp files from earlier sessions before writing
+      cleanupStaleOpfsTempFiles().catch(() => {});
+
+      const serviceOpts: FileTransferOptions = {
+        maxMessageSize: options.maxMessageSize,
+        directSavePlan: directSavePlan ?? null,
+      };
+
+      const service = new FileTransferService(transport, serviceOpts);
+      transferServiceRef.current = service;
+      setReceivedFiles([]);
+
+      await service.receiveFiles(
+        incomingManifest,
+        (p) => {
+          setProgress({ ...p });
+        },
+        (_fileIndex, metadata, blob, savedDirectly) => {
+          setReceivedFiles((prev) => [
+            ...prev,
+            {
+              name: metadata.name,
+              path: metadata.path,
+              size: metadata.size,
+              type: metadata.type,
+              blob,
+              sha256: metadata.sha256,
+              savedDirectly,
+            },
+          ]);
+
+          // Skip browser download prompt if already streamed directly to chosen disk handle
+          if (!savedDirectly) {
+            FileTransferService.triggerDownload(blob, metadata.name);
+          }
+        }
+      );
+    },
+    [transport, options.maxMessageSize]
+  );
 
   const cancel = useCallback(() => {
     transferServiceRef.current?.cancel();
-    setProgress((prev) => prev ? { ...prev, status: 'CANCELLED' } : undefined);
+    setProgress((prev) => (prev ? { ...prev, status: 'CANCELLED' } : undefined));
+  }, []);
+
+  const clearReceived = useCallback(() => {
+    setReceivedFiles([]);
+    setProgress(undefined);
+    cleanupStaleOpfsTempFiles(true).catch(() => {});
   }, []);
 
   return {
@@ -102,8 +138,10 @@ export function useFileTransfer(transport: TransferTransport | null) {
     setManifest,
     receivedFiles,
     prepareManifest,
+    addLane,
     startSending,
     startReceiving,
     cancel,
+    clearReceived,
   };
 }

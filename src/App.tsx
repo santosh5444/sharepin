@@ -7,18 +7,31 @@ import { useSession } from './hooks/useSession';
 import { usePeerConnection } from './hooks/usePeerConnection';
 import { useFileTransfer } from './hooks/useFileTransfer';
 import { TransferManifest } from './types/transfer';
+import { DirectSavePlan } from './utils/fileSink';
 import { playSuccessChime } from './utils/audioFeedback';
 
 type View = 'home' | 'send' | 'receive';
 
 export const App: React.FC = () => {
   const [currentView, setCurrentView] = useState<View>('home');
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('sharepin_theme');
+      if (saved) return saved === 'dark';
+      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+    } catch {
+      return false;
+    }
+  });
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
-  const [activeTransport, setActiveTransport] = useState<RTCDataChannel | WebSocket | null>(null);
+  const [activeTransport, setActiveTransport] = useState<RTCDataChannel[] | WebSocket | null>(null);
+  const [maxMessageSize, setMaxMessageSize] = useState<number>(256 * 1024);
   const [incomingManifest, setIncomingManifest] = useState<TransferManifest | null>(null);
   const [receiverAccepted, setReceiverAccepted] = useState(false);
+  const [directSavePlan, setDirectSavePlan] = useState<DirectSavePlan | null>(null);
   const [scannedPin, setScannedPin] = useState<string>('');
   const scannedPinProcessed = useRef(false);
+  const extraChannelsRef = useRef<RTCDataChannel[]>([]);
 
   const {
     sessionState,
@@ -41,13 +54,27 @@ export const App: React.FC = () => {
     handleOffer,
     handleAnswer,
     handleIceCandidate,
+    getIceState,
     close: closePeerConnection,
   } = usePeerConnection({
     sessionId,
     role,
     signalingService,
-    onDataChannelReady: (channel) => {
-      setActiveTransport(channel);
+    onDataChannelReady: (channel, allChannels, sctpMax) => {
+      const openChannels = (allChannels && allChannels.length > 0 ? allChannels : [channel]).filter(
+        (ch) => ch.readyState === 'open'
+      );
+      if (sctpMax) setMaxMessageSize(sctpMax);
+      setActiveTransport(openChannels.length > 0 ? openChannels : [channel]);
+    },
+    onExtraDataChannelReady: (channel) => {
+      if (!extraChannelsRef.current.includes(channel)) {
+        extraChannelsRef.current.push(channel);
+      }
+      addLane(channel);
+      setActiveTransport((prev) =>
+        Array.isArray(prev) && !prev.includes(channel) ? [...prev, channel] : prev
+      );
     },
     onError: (err) => {
       // If WebRTC fails (e.g. strict NAT/5G), fall back seamlessly to signaling WebSocket
@@ -67,10 +94,23 @@ export const App: React.FC = () => {
     progress: transferProgress,
     receivedFiles,
     prepareManifest,
+    addLane,
     startSending,
     startReceiving,
     cancel: cancelTransfer,
-  } = useFileTransfer(activeTransport);
+    clearReceived,
+  } = useFileTransfer(activeTransport, { maxMessageSize });
+
+  // Attach any extra lanes that opened before FileTransferService initialized
+  useEffect(() => {
+    if (Array.isArray(activeTransport)) {
+      for (const ch of extraChannelsRef.current) {
+        if (ch.readyState === 'open') {
+          addLane(ch);
+        }
+      }
+    }
+  }, [activeTransport, addLane]);
 
   const isSendingRef = useRef(false);
   const isReceivingRef = useRef(false);
@@ -79,9 +119,12 @@ export const App: React.FC = () => {
     resetSession();
     closePeerConnection();
     setActiveTransport(null);
+    extraChannelsRef.current = [];
     setIncomingManifest(null);
     setSelectedFiles([]);
     setReceiverAccepted(false);
+    setDirectSavePlan(null);
+    clearReceived();
     isSendingRef.current = false;
     isReceivingRef.current = false;
   };
@@ -227,7 +270,11 @@ export const App: React.FC = () => {
       signalingService.publishManifest(sessionId, manifest);
 
       // Initiate WebRTC Offer if not already established
-      if (!activeTransport || (activeTransport instanceof RTCDataChannel && activeTransport.readyState !== 'open')) {
+      const isPrimaryOpen =
+        Array.isArray(activeTransport) &&
+        activeTransport[0] &&
+        activeTransport[0].readyState === 'open';
+      if (!isPrimaryOpen) {
         await startOffer(true);
       }
     } catch (err: any) {
@@ -242,8 +289,9 @@ export const App: React.FC = () => {
     setSessionState('CANCELLED');
   };
 
-  // 5. RECEIVER: Accepts transfer
-  const handleAcceptTransfer = () => {
+  // 5. RECEIVER: Accepts transfer (optionally with Direct-to-Disk handle)
+  const handleAcceptTransfer = (savePlan?: DirectSavePlan | null) => {
+    setDirectSavePlan(savePlan ?? null);
     setReceiverAccepted(true);
     setSessionState('CONNECTING');
     signalingService.sendMessage('SENDER_APPROVED', null, 'receiver', sessionId);
@@ -298,21 +346,27 @@ export const App: React.FC = () => {
   }, [sessionState, sessionId, receiverAccepted, role, signalingService]);
 
   // Synchronized NAT Traversal / 5G Fallback timer:
-  // Fast 2.5-second failover ensures instant streaming across strict symmetric cellular/Wi-Fi NATs
-  // before seamlessly engaging ultra-fast Cloudflare edge WebSocket relay.
+  // Gives direct P2P 3.5s (or 5s if ICE already connected) before falling back to Cloudflare edge WebSocket relay.
   useEffect(() => {
-    if (receiverAccepted && (!activeTransport || (activeTransport instanceof RTCDataChannel && activeTransport.readyState !== 'open'))) {
+    const isP2POpen =
+      Array.isArray(activeTransport) &&
+      activeTransport[0]?.readyState === 'open';
+    const isWs = activeTransport instanceof WebSocket;
+
+    if (receiverAccepted && !isP2POpen && !isWs) {
+      const iceState = getIceState();
+      const timeoutMs = iceState === 'connected' || iceState === 'completed' ? 5000 : 3500;
       const timer = setTimeout(() => {
         const ws = signalingService.getWebSocketTransport();
-        if (ws && (activeTransport as any) !== ws) {
-          console.log('WebRTC connection not open within 2.5s (likely symmetric NAT). Engaging Cloudflare Edge Relay.');
+        if (ws) {
+          console.log('WebRTC connection not open in time (likely symmetric NAT). Engaging Cloudflare Edge Relay.');
           signalingService.sendMessage('FALLBACK_TO_RELAY', null, role, sessionId);
           fallbackToRelayTransport();
         }
-      }, 2500);
+      }, timeoutMs);
       return () => clearTimeout(timer);
     }
-  }, [receiverAccepted, activeTransport, signalingService, role, sessionId, fallbackToRelayTransport]);
+  }, [receiverAccepted, activeTransport, signalingService, role, sessionId, fallbackToRelayTransport, getIceState]);
 
   // 6. SENDER: Start file stream when transport is open AND receiver accepted
   useEffect(() => {
@@ -354,7 +408,7 @@ export const App: React.FC = () => {
     ) {
       isReceivingRef.current = true;
       setSessionState('TRANSFERRING');
-      startReceiving(incomingManifest)
+      startReceiving(incomingManifest, directSavePlan)
         .then(() => {
           setSessionState('COMPLETED');
         })
@@ -370,7 +424,7 @@ export const App: React.FC = () => {
           }
         });
     }
-  }, [role, activeTransport, receiverAccepted, incomingManifest, startReceiving, setSessionState, setErrorMessage, signalingService, sessionId, fallbackToRelayTransport]);
+  }, [role, activeTransport, receiverAccepted, incomingManifest, directSavePlan, startReceiving, setSessionState, setErrorMessage, signalingService, sessionId, fallbackToRelayTransport]);
 
   // Audio Chime on Completion
   useEffect(() => {
@@ -396,11 +450,20 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => {
+    try {
+      document.documentElement.classList.toggle('dark', isDark);
+      localStorage.setItem('sharepin_theme', isDark ? 'dark' : 'light');
+    } catch {}
+  }, [isDark]);
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div className="min-h-screen flex flex-col bg-mesh-light text-slate-900 dark:text-slate-100 transition-colors duration-200">
       <Header
         currentView={currentView}
         onNavigateHome={handleNavigateHome}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((d) => !d)}
       />
 
       <main className="flex-1 flex flex-col items-center justify-center">
@@ -433,7 +496,7 @@ export const App: React.FC = () => {
             transferProgress={transferProgress}
             errorMessage={errorMessage}
             onReset={resetAll}
-            isDirectP2P={activeTransport instanceof RTCDataChannel}
+            isDirectP2P={Array.isArray(activeTransport)}
           />
         )}
 
@@ -457,30 +520,30 @@ export const App: React.FC = () => {
             transferProgress={transferProgress}
             errorMessage={errorMessage}
             onReset={resetAll}
-            isDirectP2P={activeTransport instanceof RTCDataChannel}
+            isDirectP2P={Array.isArray(activeTransport)}
           />
         )}
       </main>
 
-      <footer className="w-full border-t border-slate-200/80 py-6 text-center text-xs text-slate-500">
+      <footer className="w-full border-t border-slate-200/80 dark:border-slate-800/80 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
         <div className="max-w-5xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center space-x-2">
-            <strong className="text-slate-800">SharePin</strong>
-            <span className="text-slate-300">•</span>
+            <strong className="text-slate-800 dark:text-slate-200">SharePin</strong>
+            <span className="text-slate-300 dark:text-slate-700">•</span>
             <span>Pure Peer-to-Peer File Transfer</span>
           </div>
 
           {/* Crafted with love credit */}
-          <div className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-full bg-slate-100/90 border border-slate-200/80 shadow-sm text-xs text-slate-600 transition hover:border-brand-200">
+          <div className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-full bg-white/80 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-800 shadow-sm text-xs text-slate-600 dark:text-slate-300 transition hover:border-brand-200 dark:hover:border-brand-700">
             <span>Made with</span>
             <span className="text-rose-500 text-sm animate-pulse inline-block select-none leading-none">❤️</span>
             <span>by</span>
-            <span className="font-extrabold tracking-wide bg-gradient-to-r from-brand-600 via-indigo-600 to-purple-600 bg-clip-text text-transparent">
+            <span className="font-extrabold tracking-wide bg-gradient-to-r from-brand-600 via-indigo-600 to-purple-600 dark:from-brand-400 dark:via-indigo-400 dark:to-purple-400 bg-clip-text text-transparent">
               Santosh
             </span>
           </div>
 
-          <div className="text-slate-400">
+          <div className="text-slate-400 dark:text-slate-500">
             Encrypted WebRTC • Zero Storage • Ephemeral P2P
           </div>
         </div>

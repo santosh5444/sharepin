@@ -7,7 +7,8 @@ interface UsePeerConnectionOptions {
   sessionId: string;
   role: PeerRole;
   signalingService: SignalingService;
-  onDataChannelReady: (channel: RTCDataChannel) => void;
+  onDataChannelReady: (channel: RTCDataChannel, allChannels?: RTCDataChannel[], maxMessageSize?: number) => void;
+  onExtraDataChannelReady?: (channel: RTCDataChannel) => void;
   onError: (error: Error) => void;
 }
 
@@ -50,7 +51,14 @@ export function usePeerConnection(options: UsePeerConnectionOptions) {
         setConnectionState(state);
       },
       onDataChannelOpened: (channel) => {
-        optionsRef.current.onDataChannelReady(channel);
+        optionsRef.current.onDataChannelReady(
+          channel,
+          pc.getAllDataChannels(),
+          pc.getMaxMessageSize()
+        );
+      },
+      onExtraDataChannelOpened: (channel) => {
+        optionsRef.current.onExtraDataChannelReady?.(channel);
       },
       onError: (err) => {
         optionsRef.current.onError(err);
@@ -121,6 +129,10 @@ export function usePeerConnection(options: UsePeerConnectionOptions) {
     setConnectionState('closed');
   }, []);
 
+  const getIceState = useCallback((): RTCIceConnectionState | null => {
+    return peerServiceRef.current?.getIceConnectionState() ?? null;
+  }, []);
+
   return {
     connectionState,
     initConnection,
@@ -128,6 +140,7 @@ export function usePeerConnection(options: UsePeerConnectionOptions) {
     handleOffer,
     handleAnswer,
     handleIceCandidate,
+    getIceState,
     close,
   };
 }

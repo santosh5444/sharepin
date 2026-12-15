@@ -40,8 +40,11 @@ export interface TransferProgress {
   totalBytesTransferred: number;
   totalBytes: number;
   speedBps: number;        // Bytes per second
+  averageSpeedBps?: number;
   etaSeconds: number | null;
   status: TransferStatus;
+  activeLanes?: number;
+  storageMode?: 'direct-disk' | 'opfs-worker' | 'opfs' | 'memory';
   errorMessage?: string;
 }
 
@@ -75,10 +78,13 @@ export enum PacketType {
 
 export const HEADER_SIZE = 20;
 
-// Turbo 256 KiB chunk size: maximum throughput for modern WebRTC DataChannels & WebSocket relays
-export const DEFAULT_CHUNK_SIZE = 256 * 1024; // 256 KiB
+// Fits cleanly inside standard 256 KiB SCTP frames (262,124 + 20 = 262,144 bytes)
+export const DEFAULT_CHUNK_SIZE = 256 * 1024 - HEADER_SIZE;
+export const MAX_WEBRTC_CHUNK_SIZE = 512 * 1024 - HEADER_SIZE;
+export const MIN_CHUNK_SIZE = 16 * 1024;
 
-// Ultra-smooth continuous pacing thresholds (8 MiB flight window with tight 2 MiB drain gap)
-// Delivers continuous peak gigabit speeds over fast Wi-Fi and 5G connections without stalls
-export const BUFFERED_AMOUNT_LOW_THRESHOLD = 6 * 1024 * 1024; // 6 MiB
+// Continuous high-throughput pacing thresholds
+export const BUFFERED_AMOUNT_LOW_THRESHOLD = 6 * 1024 * 1024; // 6 MiB (WebSocket / fallback)
 export const BUFFERED_AMOUNT_HIGH_WATERMARK = 8 * 1024 * 1024; // 8 MiB
+export const WEBRTC_BUFFERED_LOW_THRESHOLD = 10 * 1024 * 1024; // 10 MiB per WebRTC lane
+export const WEBRTC_BUFFERED_HIGH_WATERMARK = 16 * 1024 * 1024; // 16 MiB per WebRTC lane

@@ -8,8 +8,15 @@ export interface PeerConnectionConfig {
   onIceCandidate: (candidate: RTCIceCandidate) => void;
   onConnectionStateChange: (state: RTCPeerConnectionState) => void;
   onDataChannelOpened: (channel: RTCDataChannel) => void;
+  onExtraDataChannelOpened?: (channel: RTCDataChannel) => void;
   onError: (error: Error) => void;
 }
+
+const AUXILIARY_LANE_LABELS = [
+  'sharepin-lane-1',
+  'sharepin-lane-2',
+  'sharepin-lane-3',
+] as const;
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   {
@@ -27,6 +34,7 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 export class PeerConnectionService {
   private pc: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
+  private extraDataChannels: RTCDataChannel[] = [];
   private config: PeerConnectionConfig;
 
   constructor(config: PeerConnectionConfig) {
@@ -44,7 +52,9 @@ export class PeerConnectionService {
 
     this.pc = new RTCPeerConnection({
       iceServers,
-      iceCandidatePoolSize: 2,
+      iceCandidatePoolSize: 4,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
     });
 
     this.pc.onicecandidate = (event) => {
@@ -74,35 +84,55 @@ export class PeerConnectionService {
     };
 
     if (isInitiator) {
-      // Sender creates the RTCDataChannel
+      // Sender creates primary channel + parallel striping lanes in the same SCTP association
       this.dataChannel = this.pc.createDataChannel('sharepin-transfer', {
         ordered: true,
       });
-      this.setupDataChannel(this.dataChannel);
+      this.setupDataChannel(this.dataChannel, true);
+
+      for (const label of AUXILIARY_LANE_LABELS) {
+        const lane = this.pc.createDataChannel(label, { ordered: true });
+        this.extraDataChannels.push(lane);
+        this.setupDataChannel(lane, false);
+      }
     } else {
-      // Receiver waits for the data channel event
+      // Receiver listens for primary and auxiliary data channel events
       this.pc.ondatachannel = (event) => {
-        this.dataChannel = event.channel;
-        this.setupDataChannel(this.dataChannel);
+        const ch = event.channel;
+        if (ch.label === 'sharepin-transfer' || !this.dataChannel) {
+          this.dataChannel = ch;
+          this.setupDataChannel(ch, true);
+        } else {
+          this.extraDataChannels.push(ch);
+          this.setupDataChannel(ch, false);
+        }
       };
     }
   }
 
-  private setupDataChannel(channel: RTCDataChannel): void {
+  private setupDataChannel(channel: RTCDataChannel, isPrimary: boolean): void {
     channel.binaryType = 'arraybuffer';
 
+    const notifyOpen = () => {
+      if (isPrimary) {
+        this.config.onDataChannelOpened(channel);
+      } else {
+        this.config.onExtraDataChannelOpened?.(channel);
+      }
+    };
+
     if (channel.readyState === 'open') {
-      this.config.onDataChannelOpened(channel);
+      notifyOpen();
     }
 
-    channel.onopen = () => {
-      this.config.onDataChannelOpened(channel);
-    };
+    channel.onopen = notifyOpen;
 
-    channel.onerror = (ev) => {
-      const err = (ev as any).error || new Error('RTCDataChannel encountered an error');
-      this.config.onError(err);
-    };
+    if (isPrimary) {
+      channel.onerror = (ev) => {
+        const err = (ev as any).error || new Error('RTCDataChannel encountered an error');
+        this.config.onError(err);
+      };
+    }
   }
 
   private queuedCandidates: RTCIceCandidateInit[] = [];
@@ -167,6 +197,23 @@ export class PeerConnectionService {
     return this.dataChannel;
   }
 
+  public getAllDataChannels(): RTCDataChannel[] {
+    const all: RTCDataChannel[] = [];
+    if (this.dataChannel) all.push(this.dataChannel);
+    for (const ch of this.extraDataChannels) {
+      all.push(ch);
+    }
+    return all;
+  }
+
+  public getMaxMessageSize(): number {
+    return this.pc?.sctp?.maxMessageSize || 256 * 1024;
+  }
+
+  public getIceConnectionState(): RTCIceConnectionState | null {
+    return this.pc?.iceConnectionState ?? null;
+  }
+
   public close(): void {
     if (this.dataChannel) {
       try {
@@ -174,6 +221,13 @@ export class PeerConnectionService {
       } catch {}
       this.dataChannel = null;
     }
+
+    for (const ch of this.extraDataChannels) {
+      try {
+        ch.close();
+      } catch {}
+    }
+    this.extraDataChannels = [];
 
     if (this.pc) {
       try {
