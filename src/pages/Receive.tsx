@@ -277,7 +277,7 @@ export const Receive: React.FC<ReceiveProps> = ({
 
           <div className="mt-8 pt-6 border-t border-slate-100 dark:border-slate-800 flex items-center justify-center space-x-2 text-xs text-slate-400 dark:text-slate-500">
             <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-            <span>Encrypted WebRTC • Direct-to-disk streaming supported</span>
+            <span>End-to-End Encrypted • Direct-to-disk streaming supported</span>
           </div>
         </div>
       )}

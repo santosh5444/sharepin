@@ -22,7 +22,7 @@ export const Home: React.FC<HomeProps> = ({ onSelectSend, onSelectReceive }) => 
       <div className="text-center max-w-2xl mx-auto mb-10 sm:mb-14">
         <div className="inline-flex items-center space-x-2 px-3.5 py-1.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800 shadow-sm text-slate-700 dark:text-slate-300 text-xs sm:text-sm font-medium mb-6 backdrop-blur-md">
           <Sparkles className="w-3.5 h-3.5 text-brand-500" />
-          <span>4× Parallel WebRTC • Direct-to-Disk Streaming • 5-Digit PIN</span>
+          <span>4× Parallel Transfer • Direct-to-Disk Streaming • 5-Digit PIN</span>
         </div>
 
         <h1 className="text-4xl sm:text-6xl font-extrabold text-slate-900 dark:text-white tracking-tight leading-[1.1]">
@@ -115,7 +115,7 @@ export const Home: React.FC<HomeProps> = ({ onSelectSend, onSelectReceive }) => 
             <div>
               <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">4× Parallel Lanes</h4>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                Striped WebRTC channels & 4-chunk read-ahead keep local Wi-Fi and 5G pipes saturated.
+                Multi-lane direct streaming & smart read-ahead keep local Wi-Fi and 5G pipes saturated.
               </p>
             </div>
           </div>
@@ -127,7 +127,7 @@ export const Home: React.FC<HomeProps> = ({ onSelectSend, onSelectReceive }) => 
             <div>
               <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">Direct-to-Disk</h4>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                Streams multi-GB files straight to disk or OPFS SyncWorker without eating browser RAM.
+                Streams multi-GB files straight to disk storage without eating browser RAM.
               </p>
             </div>
           </div>

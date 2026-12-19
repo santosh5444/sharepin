@@ -22,12 +22,12 @@ function getStorageBadge(storageMode?: TransferProgressType['storageMode']) {
       };
     case 'opfs-worker':
       return {
-        label: 'OPFS SyncWorker',
+        label: 'Fast Disk Stream',
         className: 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800/60',
       };
     case 'opfs':
       return {
-        label: 'OPFS Disk Stream',
+        label: 'Disk Stream',
         className: 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800/60',
       };
     case 'memory':
@@ -84,7 +84,7 @@ export const TransferProgress: React.FC<TransferProgressProps> = ({
                   : 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/60'
               }`}>
                 {isDirectP2P ? <Zap className="w-3 h-3" /> : <Cloud className="w-3 h-3" />}
-                <span>{isDirectP2P ? laneLabel : 'Cloudflare Edge Relay'}</span>
+                <span>{isDirectP2P ? laneLabel : 'Encrypted Relay'}</span>
               </span>
             )}
             {storageBadge && (
@@ -192,7 +192,7 @@ export const TransferProgress: React.FC<TransferProgressProps> = ({
           </div>
         ) : (
           <div className="text-xs text-slate-500 dark:text-slate-400">
-            End-to-end encrypted WebRTC DTLS
+            End-to-end encrypted transfer
           </div>
         )}
 

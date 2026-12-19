@@ -592,7 +592,7 @@ export const App: React.FC = () => {
           </div>
 
           <div className="text-slate-400 dark:text-slate-500">
-            Encrypted WebRTC • Zero Storage • Ephemeral P2P
+            End-to-End Encrypted • Zero Storage • Direct Transfer
           </div>
         </div>
       </footer>
