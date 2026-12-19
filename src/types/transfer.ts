@@ -26,6 +26,7 @@ export type TransferStatus =
   | 'APPROVED'
   | 'REJECTED'
   | 'TRANSFERRING'
+  | 'PAUSED'
   | 'VERIFYING_INTEGRITY'
   | 'COMPLETED'
   | 'CANCELLED'
@@ -74,6 +75,8 @@ export enum PacketType {
   HANDSHAKE_PROBE = 0x05,
   HANDSHAKE_ACK = 0x06,
   TRANSFER_COMPLETE = 0x07,
+  PAUSE = 0x08,
+  RESUME = 0x09,
 }
 
 export const HEADER_SIZE = 20;

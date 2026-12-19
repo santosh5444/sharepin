@@ -42,6 +42,8 @@ interface ReceiveProps {
   onAcceptTransfer?: (savePlan?: DirectSavePlan | null) => void;
   onDeclineTransfer?: () => void;
   onCancelTransfer?: () => void;
+  onPauseTransfer?: () => void;
+  onResumeTransfer?: () => void;
   sessionState?: SessionState;
   pin?: string;
   incomingManifest?: TransferManifest | null;
@@ -89,6 +91,8 @@ export const Receive: React.FC<ReceiveProps> = ({
   onAcceptTransfer,
   onDeclineTransfer,
   onCancelTransfer,
+  onPauseTransfer,
+  onResumeTransfer,
   sessionState = 'IDLE',
   pin: propPin = '',
   incomingManifest = null,
@@ -411,6 +415,8 @@ export const Receive: React.FC<ReceiveProps> = ({
             <TransferProgress
               progress={transferProgress}
               onCancel={onCancelTransfer}
+              onPause={onPauseTransfer}
+              onResume={onResumeTransfer}
               role="receiver"
               isDirectP2P={isDirectP2P}
             />

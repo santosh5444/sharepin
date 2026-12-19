@@ -2,8 +2,8 @@
  * File Sink Utility (Direct-to-Disk, OPFS Worker SyncAccessHandle, OPFS Writable, & RAM)
  *
  * Tier 1: File System Access API (`direct-disk`) — streams directly to user-selected file/folder (0 temp space, 0 copy).
- * Tier 2: OPFS Web Worker `createSyncAccessHandle` (`opfs-worker`) — 3-5x faster disk I/O, works on Chrome/Safari/Firefox.
- * Tier 3: OPFS Main-Thread `createWritable` (`opfs`) — fallback zero-RAM disk sink for >= 10 MiB files.
+ * Tier 2: OPFS Web Worker `createSyncAccessHandle` (`opfs-worker`) — 3-5x faster disk I/O, supports byte-offset resume.
+ * Tier 3: OPFS Main-Thread `createWritable` (`opfs`) — fallback zero-RAM disk sink for >= 10 MiB files, supports resume.
  * Tier 4: In-Memory Blob (`memory`) — micro-latency sink for small files (< 10 MiB).
  */
 
@@ -14,9 +14,24 @@ export type StorageMode = 'direct-disk' | 'opfs-worker' | 'opfs' | 'memory';
 export interface FileSink {
   storageMode: StorageMode;
   savedDirectly?: boolean;
+  tempId?: string;
   write(chunk: Uint8Array): Promise<void> | void;
+  flushAndKeep?(): Promise<number>;
   close(): Promise<Blob>;
-  abort?(): Promise<void>;
+  abort?(preserveTemp?: boolean): Promise<void>;
+}
+
+export interface FileSinkOptions {
+  resumeTempId?: string;
+  resumeByteOffset?: number;
+  onBatchFlushed?: (flushedBytes: number, tempId?: string) => void;
+}
+
+export interface ResumeCheckpoint {
+  fingerprint: string;
+  tempId: string;
+  bytesWritten: number;
+  updatedAt: number;
 }
 
 export type DirectSavePlan =
@@ -26,7 +41,58 @@ export type DirectSavePlan =
 const OPFS_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
 const WRITE_BATCH_SIZE = 8 * 1024 * 1024; // 8 MiB batches minimize disk/IPC syscalls
 const OPFS_PREFIX = 'sharepin_';
-const OPFS_STALE_AGE_MS = 30 * 60 * 1000; // 30 minutes
+const OPFS_STALE_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours (allows multi-GB resume)
+const RESUME_STORAGE_PREFIX = 'sharepin_resume_';
+
+export function buildFileFingerprint(name: string, size: number, lastModified?: number): string {
+  return `${name}::${size}::${lastModified || 0}`;
+}
+
+export function saveResumeCheckpoint(checkpoint: ResumeCheckpoint): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      `${RESUME_STORAGE_PREFIX}${checkpoint.fingerprint}`,
+      JSON.stringify(checkpoint)
+    );
+  } catch {}
+}
+
+export function clearResumeCheckpoint(fingerprint: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(`${RESUME_STORAGE_PREFIX}${fingerprint}`);
+  } catch {}
+}
+
+export async function findValidOpfsResume(
+  fingerprint: string
+): Promise<{ tempId: string; bytesWritten: number } | null> {
+  try {
+    if (typeof localStorage === 'undefined' || typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
+      return null;
+    }
+    const raw = localStorage.getItem(`${RESUME_STORAGE_PREFIX}${fingerprint}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ResumeCheckpoint;
+    if (!parsed?.tempId || !parsed.bytesWritten || parsed.bytesWritten <= 0) return null;
+    if (Date.now() - (parsed.updatedAt || 0) > OPFS_STALE_AGE_MS) {
+      clearResumeCheckpoint(fingerprint);
+      return null;
+    }
+
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle(parsed.tempId);
+    const file = await handle.getFile();
+    if (file.size < parsed.bytesWritten) {
+      return null;
+    }
+    return { tempId: parsed.tempId, bytesWritten: parsed.bytesWritten };
+  } catch {
+    clearResumeCheckpoint(fingerprint);
+    return null;
+  }
+}
 
 export function isDirectDiskSupported(fileCount = 1): boolean {
   if (typeof window === 'undefined') return false;
@@ -141,24 +207,33 @@ function createBatchedWritableSink(
   writable: FileSystemWritableFileStream,
   storageMode: StorageMode,
   finalize: () => Promise<Blob>,
-  onAbort?: () => Promise<void>
+  options: {
+    tempId?: string;
+    initialBytes?: number;
+    onBatchFlushed?: (flushedBytes: number, tempId?: string) => void;
+    onRemoveTemp?: () => Promise<void>;
+  } = {}
 ): FileSink {
   let writeBuffer: Uint8Array[] = [];
   let bufferedBytes = 0;
+  let totalFlushed = options.initialBytes || 0;
 
   const flushBuffer = async () => {
     if (bufferedBytes === 0) return;
     const batch = new Blob(writeBuffer as unknown as BlobPart[]);
+    const batchLen = bufferedBytes;
     writeBuffer = [];
     bufferedBytes = 0;
     await writable.write(batch);
+    totalFlushed += batchLen;
+    options.onBatchFlushed?.(totalFlushed, options.tempId);
   };
 
   return {
     storageMode,
     savedDirectly: storageMode === 'direct-disk',
+    tempId: options.tempId,
     async write(chunk: Uint8Array) {
-      // Copy slice only if backed by a larger packet buffer so retained views don't pin packet headers
       const owned =
         chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
           ? chunk
@@ -169,18 +244,32 @@ function createBatchedWritableSink(
         await flushBuffer();
       }
     },
+    async flushAndKeep(): Promise<number> {
+      await flushBuffer();
+      await writable.close();
+      return totalFlushed;
+    },
     async close(): Promise<Blob> {
       await flushBuffer();
       await writable.close();
       return finalize();
     },
-    async abort(): Promise<void> {
+    async abort(preserveTemp = false): Promise<void> {
+      if (preserveTemp && options.tempId) {
+        try {
+          await flushBuffer();
+          await writable.close();
+          return;
+        } catch {}
+      }
       writeBuffer = [];
       bufferedBytes = 0;
       try {
         await writable.abort();
       } catch {}
-      if (onAbort) await onAbort();
+      if (!preserveTemp && options.onRemoveTemp) {
+        await options.onRemoveTemp();
+      }
     },
   };
 }
@@ -190,7 +279,7 @@ let syncHandle = null;
 let writeOffset = 0;
 
 self.onmessage = async (ev) => {
-  const { id, cmd, tempId, buffer } = ev.data;
+  const { id, cmd, tempId, buffer, resumeByteOffset } = ev.data;
   try {
     if (cmd === 'open') {
       const root = await navigator.storage.getDirectory();
@@ -199,8 +288,9 @@ self.onmessage = async (ev) => {
         throw new Error('SyncAccessHandle not supported');
       }
       syncHandle = await handle.createSyncAccessHandle();
-      syncHandle.truncate(0);
-      writeOffset = 0;
+      const startAt = typeof resumeByteOffset === 'number' && resumeByteOffset > 0 ? resumeByteOffset : 0;
+      syncHandle.truncate(startAt);
+      writeOffset = startAt;
       self.postMessage({ id, ok: true });
     } else if (cmd === 'write') {
       const bytes = new Uint8Array(buffer);
@@ -210,6 +300,11 @@ self.onmessage = async (ev) => {
         if (count <= 0) throw new Error('OPFS sync write stalled');
         written += count;
         writeOffset += count;
+      }
+      self.postMessage({ id, ok: true });
+    } else if (cmd === 'flush') {
+      if (syncHandle) {
+        syncHandle.flush();
       }
       self.postMessage({ id, ok: true });
     } else if (cmd === 'close') {
@@ -234,7 +329,8 @@ self.onmessage = async (ev) => {
 
 async function tryCreateOpfsWorkerSink(
   root: FileSystemDirectoryHandle,
-  tempId: string
+  tempId: string,
+  options: FileSinkOptions = {}
 ): Promise<FileSink | null> {
   if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
     return null;
@@ -276,10 +372,12 @@ async function tryCreateOpfsWorkerSink(
       });
     };
 
-    await callWorker({ cmd: 'open', tempId });
+    const initialBytes = options.resumeByteOffset || 0;
+    await callWorker({ cmd: 'open', tempId, resumeByteOffset: initialBytes });
 
     let writeBuffer: Uint8Array[] = [];
     let bufferedBytes = 0;
+    let totalFlushed = initialBytes;
 
     const flushToWorker = async () => {
       if (bufferedBytes === 0) return;
@@ -289,9 +387,12 @@ async function tryCreateOpfsWorkerSink(
         combined.set(part, offset);
         offset += part.byteLength;
       }
+      const batchLen = bufferedBytes;
       writeBuffer = [];
       bufferedBytes = 0;
       await callWorker({ cmd: 'write', buffer: combined.buffer }, [combined.buffer]);
+      totalFlushed += batchLen;
+      options.onBatchFlushed?.(totalFlushed, tempId);
     };
 
     const cleanupWorker = () => {
@@ -303,6 +404,7 @@ async function tryCreateOpfsWorkerSink(
 
     return {
       storageMode: 'opfs-worker',
+      tempId,
       async write(chunk: Uint8Array) {
         const owned =
           chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength
@@ -314,6 +416,12 @@ async function tryCreateOpfsWorkerSink(
           await flushToWorker();
         }
       },
+      async flushAndKeep(): Promise<number> {
+        await flushToWorker();
+        await callWorker({ cmd: 'close' });
+        cleanupWorker();
+        return totalFlushed;
+      },
       async close(): Promise<Blob> {
         await flushToWorker();
         await callWorker({ cmd: 'close' });
@@ -321,14 +429,24 @@ async function tryCreateOpfsWorkerSink(
         const handle = await root.getFileHandle(tempId);
         return handle.getFile();
       },
-      async abort(): Promise<void> {
+      async abort(preserveTemp = false): Promise<void> {
+        if (preserveTemp) {
+          try {
+            await flushToWorker();
+            await callWorker({ cmd: 'close' });
+            cleanupWorker();
+            return;
+          } catch {}
+        }
         writeBuffer = [];
         bufferedBytes = 0;
         try {
           await callWorker({ cmd: 'abort' });
         } catch {}
         cleanupWorker();
-        await root.removeEntry(tempId).catch(() => {});
+        if (!preserveTemp) {
+          await root.removeEntry(tempId).catch(() => {});
+        }
       },
     };
   } catch {
@@ -345,7 +463,8 @@ export async function createFileSink(
   mimeType: string,
   fileSize: number,
   directPlan?: DirectSavePlan | null,
-  relativePath?: string
+  relativePath?: string,
+  sinkOptions: FileSinkOptions = {}
 ): Promise<FileSink> {
   // Tier 1: Direct-to-disk streaming via File System Access API
   if (directPlan) {
@@ -355,14 +474,15 @@ export async function createFileSink(
       return createBatchedWritableSink(
         writable,
         'direct-disk',
-        () => targetHandle.getFile()
+        () => targetHandle.getFile(),
+        { onBatchFlushed: sinkOptions.onBatchFlushed }
       );
     } catch (err) {
       console.warn('Direct-to-disk sink failed, falling back to OPFS:', err);
     }
   }
 
-  // Tier 2 & 3: OPFS disk streaming for files >= 10 MiB
+  // Tier 2 & 3: OPFS disk streaming for files >= 10 MiB (supports byte-offset resume)
   if (
     typeof navigator !== 'undefined' &&
     navigator.storage &&
@@ -371,23 +491,39 @@ export async function createFileSink(
   ) {
     try {
       const root = await navigator.storage.getDirectory();
-      const tempId = `${OPFS_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`;
+      const tempId =
+        sinkOptions.resumeTempId ||
+        `${OPFS_PREFIX}${Date.now()}_${Math.random().toString(36).slice(2)}.tmp`;
 
       // Prefer SyncAccessHandle Web Worker (3-5x faster + Safari/Firefox compatible)
-      const workerSink = await tryCreateOpfsWorkerSink(root, tempId);
+      const workerSink = await tryCreateOpfsWorkerSink(root, tempId, sinkOptions);
       if (workerSink) {
         return workerSink;
       }
 
       // Fallback: main-thread OPFS FileSystemWritableFileStream
       const handle = await root.getFileHandle(tempId, { create: true });
-      const writable = await handle.createWritable();
+      const resumeOffset = sinkOptions.resumeByteOffset || 0;
+      const writable = resumeOffset > 0
+        ? await handle.createWritable({ keepExistingData: true })
+        : await handle.createWritable();
+
+      if (resumeOffset > 0) {
+        await writable.truncate(resumeOffset);
+        await writable.seek(resumeOffset);
+      }
+
       return createBatchedWritableSink(
         writable,
         'opfs',
         () => handle.getFile(),
-        async () => {
-          await root.removeEntry(tempId).catch(() => {});
+        {
+          tempId,
+          initialBytes: resumeOffset,
+          onBatchFlushed: sinkOptions.onBatchFlushed,
+          onRemoveTemp: async () => {
+            await root.removeEntry(tempId).catch(() => {});
+          },
         }
       );
     } catch {

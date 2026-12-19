@@ -153,4 +153,69 @@ describe('Transfer Pipeline Loopback Integration', () => {
     expect(receivedBytes.byteLength).toBe(fileSize);
     expect(await computeSHA256(receivedBytes)).toBe(expectedHash);
   });
+
+  it('supports pausing and resuming mid-transfer without corrupting file data', async () => {
+    const [s0, r0] = createMockLanePair(2, 2);
+
+    const fileSize = 512 * 1024;
+    const raw = new Uint8Array(fileSize);
+    for (let i = 0; i < fileSize; i++) {
+      raw[i] = (i * 13 + 5) % 256;
+    }
+    const expectedHash = await computeSHA256(raw);
+
+    const mockFile = Object.assign(new Blob([raw], { type: 'application/octet-stream' }), {
+      name: 'pause-resume-test.bin',
+      lastModified: Date.now(),
+    }) as unknown as File;
+
+    const manifest: TransferManifest = {
+      manifestId: 'loopback-pause-resume',
+      totalFiles: 1,
+      totalBytes: fileSize,
+      files: [
+        {
+          id: 'f-pr',
+          name: 'pause-resume-test.bin',
+          size: fileSize,
+          type: 'application/octet-stream',
+          chunkCount: Math.ceil(fileSize / (64 * 1024)),
+          chunkSize: 64 * 1024,
+          sha256: expectedHash,
+        },
+      ],
+    };
+
+    const sender = new FileTransferService(s0 as unknown as RTCDataChannel, { maxMessageSize: 64 * 1024 });
+    const receiver = new FileTransferService(r0 as unknown as RTCDataChannel);
+
+    let sawPaused = false;
+    let pausedOnce = false;
+    const receivedBlobs: Blob[] = [];
+
+    await Promise.all([
+      receiver.receiveFiles(
+        manifest,
+        (p) => {
+          if (p.status === 'PAUSED') sawPaused = true;
+        },
+        (_idx, _meta, outBlob) => {
+          receivedBlobs.push(outBlob);
+        }
+      ),
+      sender.sendFiles([mockFile], (p) => {
+        if (!pausedOnce && p.totalBytesTransferred > 0 && p.status === 'TRANSFERRING') {
+          pausedOnce = true;
+          sender.pause(true);
+          setTimeout(() => sender.resume(true), 30);
+        }
+        if (p.status === 'PAUSED') sawPaused = true;
+      }),
+    ]);
+
+    expect(sawPaused).toBe(true);
+    expect(receivedBlobs.length).toBe(1);
+    const outBytes = new Uint8Array(await receivedBlobs[0]!.arrayBuffer());
+    expect(await computeSHA256(outBytes)).toBe(expectedHash);
+  });
 });

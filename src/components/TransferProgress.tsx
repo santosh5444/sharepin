@@ -1,12 +1,14 @@
 import React from 'react';
 import { TransferProgress as TransferProgressType } from '../types/transfer';
 import { formatBytes, formatSpeed, formatDuration } from '../utils/formatBytes';
-import { ShieldCheck, XOctagon, Zap, HardDrive, Cloud } from 'lucide-react';
+import { ShieldCheck, XOctagon, Zap, HardDrive, Cloud, Pause, Play } from 'lucide-react';
 import { SpeedGraph } from './SpeedGraph';
 
 interface TransferProgressProps {
   progress: TransferProgressType;
   onCancel?: () => void;
+  onPause?: () => void;
+  onResume?: () => void;
   role: 'sender' | 'receiver';
   isDirectP2P?: boolean;
 }
@@ -41,6 +43,8 @@ function getStorageBadge(storageMode?: TransferProgressType['storageMode']) {
 export const TransferProgress: React.FC<TransferProgressProps> = ({
   progress,
   onCancel,
+  onPause,
+  onResume,
   role,
   isDirectP2P,
 }) => {
@@ -175,11 +179,16 @@ export const TransferProgress: React.FC<TransferProgressProps> = ({
       )}
 
       {/* Footer & Controls */}
-      <div className="flex items-center justify-between pt-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
         {progress.status === 'VERIFYING_INTEGRITY' ? (
           <div className="flex items-center space-x-1.5 text-xs text-brand-600 dark:text-brand-400 font-medium">
             <ShieldCheck className="w-4 h-4 animate-pulse" />
             <span>Verifying SHA-256 integrity...</span>
+          </div>
+        ) : progress.status === 'PAUSED' ? (
+          <div className="flex items-center space-x-1.5 text-xs text-amber-600 dark:text-amber-400 font-semibold">
+            <Pause className="w-3.5 h-3.5" />
+            <span>Transfer paused — ready to resume</span>
           </div>
         ) : (
           <div className="text-xs text-slate-500 dark:text-slate-400">
@@ -187,16 +196,40 @@ export const TransferProgress: React.FC<TransferProgressProps> = ({
           </div>
         )}
 
-        {onCancel && progress.status !== 'COMPLETED' && progress.status !== 'FAILED' && (
-          <button
-            type="button"
-            onClick={onCancel}
-            className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-700 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 rounded-xl transition"
-          >
-            <XOctagon className="w-3.5 h-3.5" />
-            <span>Cancel</span>
-          </button>
-        )}
+        <div className="flex items-center space-x-2">
+          {progress.status === 'TRANSFERRING' && onPause && (
+            <button
+              type="button"
+              onClick={onPause}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/60 rounded-xl transition"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span>Pause</span>
+            </button>
+          )}
+
+          {progress.status === 'PAUSED' && onResume && (
+            <button
+              type="button"
+              onClick={onResume}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 rounded-xl transition"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Resume</span>
+            </button>
+          )}
+
+          {onCancel && progress.status !== 'COMPLETED' && progress.status !== 'FAILED' && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:text-rose-700 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 rounded-xl transition"
+            >
+              <XOctagon className="w-3.5 h-3.5" />
+              <span>Cancel</span>
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

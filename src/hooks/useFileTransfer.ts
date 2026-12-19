@@ -21,6 +21,8 @@ export function useFileTransfer(
   const [manifest, setManifest] = useState<TransferManifest | null>(null);
   const [receivedFiles, setReceivedFiles] = useState<CompletedFileItem[]>([]);
   const transferServiceRef = useRef<FileTransferService | null>(null);
+  const activeManifestIdRef = useRef<string | null>(null);
+  const completedCountRef = useRef<number>(0);
 
   const prepareManifest = useCallback(async (files: File[]): Promise<TransferManifest> => {
     const fileMetas: FileMetadata[] = [];
@@ -79,17 +81,24 @@ export function useFileTransfer(
         throw new Error('Transfer transport is not open');
       }
 
-      // Clean up any orphaned temp files from earlier sessions before writing
+      // Clean up stale OPFS temp files older than 6 hours (preserve recent resume checkpoints)
       cleanupStaleOpfsTempFiles().catch(() => {});
+
+      const isSameSessionReconnect = activeManifestIdRef.current === incomingManifest.manifestId;
+      if (!isSameSessionReconnect) {
+        activeManifestIdRef.current = incomingManifest.manifestId;
+        completedCountRef.current = 0;
+        setReceivedFiles([]);
+      }
 
       const serviceOpts: FileTransferOptions = {
         maxMessageSize: options.maxMessageSize,
         directSavePlan: directSavePlan ?? null,
+        alreadyCompletedFiles: completedCountRef.current,
       };
 
       const service = new FileTransferService(transport, serviceOpts);
       transferServiceRef.current = service;
-      setReceivedFiles([]);
 
       await service.receiveFiles(
         incomingManifest,
@@ -97,6 +106,7 @@ export function useFileTransfer(
           setProgress({ ...p });
         },
         (_fileIndex, metadata, blob, savedDirectly) => {
+          completedCountRef.current += 1;
           setReceivedFiles((prev) => [
             ...prev,
             {
@@ -110,7 +120,6 @@ export function useFileTransfer(
             },
           ]);
 
-          // Skip browser download prompt if already streamed directly to chosen disk handle
           if (!savedDirectly) {
             FileTransferService.triggerDownload(blob, metadata.name);
           }
@@ -120,12 +129,22 @@ export function useFileTransfer(
     [transport, options.maxMessageSize]
   );
 
+  const pause = useCallback(() => {
+    transferServiceRef.current?.pause(true);
+  }, []);
+
+  const resume = useCallback(() => {
+    transferServiceRef.current?.resume(true);
+  }, []);
+
   const cancel = useCallback(() => {
     transferServiceRef.current?.cancel();
     setProgress((prev) => (prev ? { ...prev, status: 'CANCELLED' } : undefined));
   }, []);
 
   const clearReceived = useCallback(() => {
+    activeManifestIdRef.current = null;
+    completedCountRef.current = 0;
     setReceivedFiles([]);
     setProgress(undefined);
     cleanupStaleOpfsTempFiles(true).catch(() => {});
@@ -141,6 +160,8 @@ export function useFileTransfer(
     addLane,
     startSending,
     startReceiving,
+    pause,
+    resume,
     cancel,
     clearReceived,
   };

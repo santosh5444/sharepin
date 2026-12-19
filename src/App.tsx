@@ -8,6 +8,8 @@ import { usePeerConnection } from './hooks/usePeerConnection';
 import { useFileTransfer } from './hooks/useFileTransfer';
 import { TransferManifest } from './types/transfer';
 import { DirectSavePlan } from './utils/fileSink';
+import { createTextSnippetFile, extractFilesFromClipboardData } from './utils/clipboardHelpers';
+import { consumePendingSharedFiles } from './utils/shareTargetStore';
 import { playSuccessChime } from './utils/audioFeedback';
 
 type View = 'home' | 'send' | 'receive';
@@ -24,6 +26,7 @@ export const App: React.FC = () => {
     }
   });
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [queuedInitialFiles, setQueuedInitialFiles] = useState<File[]>([]);
   const [activeTransport, setActiveTransport] = useState<RTCDataChannel[] | WebSocket | null>(null);
   const [maxMessageSize, setMaxMessageSize] = useState<number>(256 * 1024);
   const [incomingManifest, setIncomingManifest] = useState<TransferManifest | null>(null);
@@ -97,6 +100,8 @@ export const App: React.FC = () => {
     addLane,
     startSending,
     startReceiving,
+    pause: pauseTransfer,
+    resume: resumeTransfer,
     cancel: cancelTransfer,
     clearReceived,
   } = useFileTransfer(activeTransport, { maxMessageSize });
@@ -122,6 +127,7 @@ export const App: React.FC = () => {
     extraChannelsRef.current = [];
     setIncomingManifest(null);
     setSelectedFiles([]);
+    setQueuedInitialFiles([]);
     setReceiverAccepted(false);
     setDirectSavePlan(null);
     clearReceived();
@@ -433,6 +439,43 @@ export const App: React.FC = () => {
     }
   }, [sessionState]);
 
+  // PWA Share Target: Detect ?shared=1 and load stashed files from IndexedDB
+  useEffect(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('shared') === '1') {
+      try {
+        window.history.replaceState({}, '', window.location.pathname);
+      } catch {}
+      consumePendingSharedFiles().then((files) => {
+        if (files.length > 0) {
+          setQueuedInitialFiles(files);
+          setCurrentView('send');
+        }
+      });
+    }
+  }, []);
+
+  // Global Ctrl+V on Home view switches straight into Send with pasted files/text
+  useEffect(() => {
+    if (currentView !== 'home') return;
+    const handleHomePaste = (e: ClipboardEvent) => {
+      const { files, text } = extractFilesFromClipboardData(e.clipboardData);
+      if (files.length > 0) {
+        e.preventDefault();
+        resetAll();
+        setQueuedInitialFiles(files);
+        setCurrentView('send');
+      } else if (text && text.trim()) {
+        e.preventDefault();
+        resetAll();
+        setQueuedInitialFiles([createTextSnippetFile(text)]);
+        setCurrentView('send');
+      }
+    };
+    window.addEventListener('paste', handleHomePaste);
+    return () => window.removeEventListener('paste', handleHomePaste);
+  }, [currentView]);
+
   // Scan-to-Receive: Detect ?pin=XXXXX query parameter on load
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
@@ -483,9 +526,12 @@ export const App: React.FC = () => {
         {currentView === 'send' && (
           <Send
             onBack={handleNavigateHome}
+            initialFiles={queuedInitialFiles}
             onCreateSession={handleCreateSession}
             onApproveTransfer={handleApproveTransfer}
             onRejectTransfer={handleRejectTransfer}
+            onPauseTransfer={pauseTransfer}
+            onResumeTransfer={resumeTransfer}
             onCancelTransfer={() => {
               cancelTransfer();
               resetAll();
@@ -509,6 +555,8 @@ export const App: React.FC = () => {
               signalingService.sendMessage('SESSION_CANCELLED', null, 'receiver', sessionId);
               setSessionState('CANCELLED');
             }}
+            onPauseTransfer={pauseTransfer}
+            onResumeTransfer={resumeTransfer}
             onCancelTransfer={() => {
               cancelTransfer();
               resetAll();

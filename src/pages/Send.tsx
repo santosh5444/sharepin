@@ -8,15 +8,36 @@ import { ErrorMessage } from '../components/ErrorMessage';
 import { SessionState } from '../types/session';
 import { TransferProgress as TransferProgressType } from '../types/transfer';
 import { formatBytes, formatSpeed } from '../utils/formatBytes';
-import { Copy, Check, Clock, UserCheck, ArrowLeft, RotateCcw, QrCode, Link2, Sparkles } from 'lucide-react';
+import {
+  createTextSnippetFile,
+  extractFilesFromClipboardData,
+  readClipboardAsFiles,
+} from '../utils/clipboardHelpers';
+import {
+  Copy,
+  Check,
+  Clock,
+  UserCheck,
+  ArrowLeft,
+  RotateCcw,
+  QrCode,
+  Link2,
+  Sparkles,
+  ClipboardPaste,
+  FileText,
+  Plus,
+} from 'lucide-react';
 import { QRCodeModal } from '../components/QRCodeModal';
 
 interface SendProps {
   onBack: () => void;
+  initialFiles?: File[];
   onCreateSession?: (files: File[]) => Promise<{ pin: string; expiresAt: number }>;
   onApproveTransfer?: () => void;
   onRejectTransfer?: () => void;
   onCancelTransfer?: () => void;
+  onPauseTransfer?: () => void;
+  onResumeTransfer?: () => void;
   sessionState?: SessionState;
   pin?: string;
   expiresAt?: number;
@@ -44,10 +65,13 @@ function getActiveStep(sessionState: SessionState): number {
 
 export const Send: React.FC<SendProps> = ({
   onBack,
+  initialFiles,
   onCreateSession,
   onApproveTransfer,
   onRejectTransfer,
   onCancelTransfer,
+  onPauseTransfer,
+  onResumeTransfer,
   sessionState = 'IDLE',
   pin = '',
   expiresAt = 0,
@@ -56,12 +80,56 @@ export const Send: React.FC<SendProps> = ({
   onReset,
   isDirectP2P,
 }) => {
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>(() => initialFiles || []);
   const [copiedPin, setCopiedPin] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
   const [inlineQrUrl, setInlineQrUrl] = useState<string>('');
   const [timeLeftSeconds, setTimeLeftSeconds] = useState<number>(180);
+  const [showTextComposer, setShowTextComposer] = useState(false);
+  const [snippetText, setSnippetText] = useState('');
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialFiles && initialFiles.length > 0) {
+      setSelectedFiles((prev) => (prev.length === 0 ? initialFiles : prev));
+    }
+  }, [initialFiles]);
+
+  // Ctrl+V / Cmd+V clipboard paste support on Send screen
+  useEffect(() => {
+    if (sessionState !== 'IDLE') return;
+
+    const handleWindowPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTextField =
+        target &&
+        (target.tagName === 'TEXTAREA' ||
+          target.tagName === 'INPUT' ||
+          target.isContentEditable);
+
+      const { files, text } = extractFilesFromClipboardData(e.clipboardData);
+
+      if (files.length > 0) {
+        e.preventDefault();
+        setSelectedFiles((prev) => [...prev, ...files]);
+        setPasteNotice(`Added ${files.length} pasted ${files.length === 1 ? 'file' : 'files'}`);
+        setTimeout(() => setPasteNotice(null), 2500);
+        return;
+      }
+
+      if (!isTextField && text && text.trim()) {
+        e.preventDefault();
+        const snippetFile = createTextSnippetFile(text);
+        setSelectedFiles((prev) => [...prev, snippetFile]);
+        setPasteNotice(`Added clipboard text (${snippetFile.name})`);
+        setTimeout(() => setPasteNotice(null), 2500);
+      }
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, [sessionState]);
 
   useEffect(() => {
     if (!expiresAt || sessionState === 'IDLE' || sessionState === 'EXPIRED' || sessionState === 'COMPLETED') {
@@ -106,6 +174,27 @@ export const Send: React.FC<SendProps> = ({
 
   const handleClearAll = () => {
     setSelectedFiles([]);
+  };
+
+  const handleClipboardButton = async () => {
+    const pasted = await readClipboardAsFiles();
+    if (pasted.length > 0) {
+      setSelectedFiles((prev) => [...prev, ...pasted]);
+      setPasteNotice(`Added ${pasted.length} item${pasted.length > 1 ? 's' : ''} from clipboard`);
+      setTimeout(() => setPasteNotice(null), 2500);
+    } else {
+      setShowTextComposer(true);
+    }
+  };
+
+  const handleAddSnippet = () => {
+    if (!snippetText.trim()) return;
+    const file = createTextSnippetFile(snippetText);
+    setSelectedFiles((prev) => [...prev, file]);
+    setSnippetText('');
+    setShowTextComposer(false);
+    setPasteNotice(`Added ${file.name}`);
+    setTimeout(() => setPasteNotice(null), 2500);
   };
 
   const handleCopyPin = async () => {
@@ -210,6 +299,65 @@ export const Send: React.FC<SendProps> = ({
           </div>
 
           <FilePicker onFilesSelected={handleFilesSelected} />
+
+          {/* Quick Clipboard Paste & Text/Link Drop */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleClipboardButton}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 hover:border-brand-300 dark:hover:border-brand-700 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-sm transition active:scale-95"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5 text-brand-600 dark:text-brand-400" />
+                <span>Paste Clipboard (Ctrl+V)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowTextComposer((v) => !v)}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 hover:border-emerald-300 dark:hover:border-emerald-700 text-xs font-semibold text-slate-700 dark:text-slate-200 shadow-sm transition active:scale-95"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>{showTextComposer ? 'Hide Text Drop' : 'Send Text / Link'}</span>
+              </button>
+            </div>
+
+            {pasteNotice && (
+              <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 animate-in fade-in duration-150">
+                {pasteNotice}
+              </span>
+            )}
+          </div>
+
+          {showTextComposer && (
+            <div className="bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm space-y-3">
+              <textarea
+                rows={3}
+                value={snippetText}
+                onChange={(e) => setSnippetText(e.target.value)}
+                placeholder="Paste links, code snippets, or quick notes to send..."
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 p-3 text-xs sm:text-sm text-slate-800 dark:text-slate-100 placeholder-slate-400 outline-none focus:border-brand-500 font-mono"
+              />
+              <div className="flex items-center justify-end space-x-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTextComposer(false)}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAddSnippet}
+                  disabled={!snippetText.trim()}
+                  className="inline-flex items-center space-x-1 px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Snippet</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           <FileList
             files={selectedFiles}
@@ -376,6 +524,8 @@ export const Send: React.FC<SendProps> = ({
             <TransferProgress
               progress={transferProgress}
               onCancel={onCancelTransfer}
+              onPause={onPauseTransfer}
+              onResume={onResumeTransfer}
               role="sender"
               isDirectP2P={isDirectP2P}
             />

@@ -1,11 +1,13 @@
 /**
- * File Transfer Engine (High-Throughput Multi-Lane + Zero-RAM Storage)
+ * File Transfer Engine (High-Throughput Multi-Lane + Pause/Resume + Zero-RAM Storage)
  *
  * Features:
  * - Multi-lane RTCDataChannel striping (up to 4 parallel SCTP channels)
+ * - Pause / Resume control synced across peers
+ * - Byte-offset checkpoint recovery on reconnect / WebRTC->Relay failover
  * - 4-chunk read-ahead disk prefetching pipeline
  * - SCTP maxMessageSize-aware framing (zero 20-byte overflow)
- * - Ordered chunk reassembly across parallel lanes (zero race conditions)
+ * - Ordered chunk reassembly across parallel lanes
  * - Streaming zero-OOM SHA-256 verification
  * - Screen Wake Lock during active transfers
  */
@@ -26,7 +28,16 @@ import {
 } from '../types/transfer';
 import { packChunk, unpackPacket } from '../utils/packetProtocol';
 import { computeFileSHA256 } from '../utils/fileIntegrity';
-import { createFileSink, DirectSavePlan, FileSink, StorageMode } from '../utils/fileSink';
+import {
+  buildFileFingerprint,
+  clearResumeCheckpoint,
+  createFileSink,
+  DirectSavePlan,
+  FileSink,
+  findValidOpfsResume,
+  saveResumeCheckpoint,
+  StorageMode,
+} from '../utils/fileSink';
 import { compressChunk, decompressChunk, isCompressibleFile } from '../utils/streamCompression';
 import { sanitizeFileName } from '../utils/validation';
 
@@ -37,10 +48,12 @@ export type TransferTransport = RTCDataChannel | WebSocket;
 export interface FileTransferOptions {
   maxMessageSize?: number;
   directSavePlan?: DirectSavePlan | null;
+  alreadyCompletedFiles?: number;
 }
 
 interface FileReceiveState {
   fileMeta: FileMetadata;
+  fingerprint: string;
   sinkPromise: Promise<FileSink>;
   storageMode?: StorageMode;
   pendingChunks: Map<number, Promise<Uint8Array>>;
@@ -67,6 +80,9 @@ export class FileTransferService {
   private lanes: TransferTransport[];
   private options: FileTransferOptions;
   private isCancelled = false;
+  private isPaused = false;
+  private pauseWaiters: Array<() => void> = [];
+  private onPauseStateChange?: (paused: boolean) => void;
   private onLaneAdded?: (lane: TransferTransport) => void;
 
   constructor(
@@ -99,6 +115,53 @@ export class FileTransferService {
     this.configureLane(lane);
     this.lanes.push(lane);
     this.onLaneAdded?.(lane);
+  }
+
+  public isPausedState(): boolean {
+    return this.isPaused;
+  }
+
+  public pause(notifyPeer = true): void {
+    if (this.isPaused || this.isCancelled) return;
+    this.isPaused = true;
+    this.onPauseStateChange?.(true);
+
+    if (notifyPeer) {
+      try {
+        const packet = packChunk(PacketType.PAUSE, 0, 0, new Uint8Array(0));
+        const primary = this.lanes[0];
+        if (primary && isLaneOpen(primary)) {
+          primary.send(packet.buffer as ArrayBuffer);
+        }
+      } catch {}
+    }
+  }
+
+  public resume(notifyPeer = true): void {
+    if (!this.isPaused) return;
+    this.isPaused = false;
+    const waiters = this.pauseWaiters.splice(0);
+    for (const resolve of waiters) {
+      resolve();
+    }
+    this.onPauseStateChange?.(false);
+
+    if (notifyPeer) {
+      try {
+        const packet = packChunk(PacketType.RESUME, 0, 0, new Uint8Array(0));
+        const primary = this.lanes[0];
+        if (primary && isLaneOpen(primary)) {
+          primary.send(packet.buffer as ArrayBuffer);
+        }
+      } catch {}
+    }
+  }
+
+  private async waitWhilePaused(): Promise<void> {
+    if (!this.isPaused || this.isCancelled) return;
+    await new Promise<void>((resolve) => {
+      this.pauseWaiters.push(resolve);
+    });
   }
 
   private getLowThreshold(lane: TransferTransport): number {
@@ -139,9 +202,6 @@ export class FileTransferService {
     } catch {}
   }
 
-  /**
-   * Waits until at least one open lane drains below its low-water threshold.
-   */
   private async waitForAnyLaneDrain(lanes: TransferTransport[]): Promise<void> {
     const hasReady = lanes.some(
       (lane) => isLaneOpen(lane) && (lane.bufferedAmount || 0) < this.getHighWatermark(lane)
@@ -177,7 +237,6 @@ export class FileTransferService {
         } catch {}
       }
 
-      // 2ms polling fallback avoids missed bufferedamountlow events across browsers & WebSockets
       timer = setInterval(() => {
         if (this.isCancelled) {
           finish();
@@ -191,9 +250,6 @@ export class FileTransferService {
     });
   }
 
-  /**
-   * Flushes a single lane until its bufferedAmount is at or below its low threshold.
-   */
   private async waitForLaneDrain(lane: TransferTransport): Promise<void> {
     const low = this.getLowThreshold(lane);
     if (!isLaneOpen(lane) || (lane.bufferedAmount || 0) <= low) {
@@ -225,11 +281,11 @@ export class FileTransferService {
     });
   }
 
-  /**
-   * Picks the open lane with the lowest bufferedAmount, waiting if all lanes are saturated.
-   */
   private async pickBestLane(): Promise<TransferTransport> {
     while (!this.isCancelled) {
+      await this.waitWhilePaused();
+      if (this.isCancelled) break;
+
       const openLanes = this.lanes.filter(isLaneOpen);
       if (openLanes.length === 0) {
         throw new Error('Transfer transport closed');
@@ -258,10 +314,15 @@ export class FileTransferService {
   }
 
   /**
-   * SENDER: Probes transport with HANDSHAKE_PROBE packets until recipient responds with HANDSHAKE_ACK.
+   * SENDER: Probes transport with chunkSize; receives optional resume offset in HANDSHAKE_ACK.
    */
-  private async performHandshake(timeoutMs: number = 15000): Promise<void> {
-    const probe = packChunk(PacketType.HANDSHAKE_PROBE, 0, 0, new Uint8Array(0));
+  private async performHandshake(
+    chunkSize: number,
+    timeoutMs: number = 15000
+  ): Promise<{ startFileIndex: number; startChunkIndex: number }> {
+    const probePayload = new Uint8Array(4);
+    new DataView(probePayload.buffer).setUint32(0, chunkSize, false);
+    const probe = packChunk(PacketType.HANDSHAKE_PROBE, 0, 0, probePayload);
     const primary = this.lanes[0]!;
 
     return new Promise((resolve, reject) => {
@@ -280,7 +341,19 @@ export class FileTransferService {
         if (unpacked && unpacked.type === PacketType.HANDSHAKE_ACK) {
           isDone = true;
           cleanup();
-          resolve();
+          if (unpacked.payload.byteLength >= 8) {
+            const view = new DataView(
+              unpacked.payload.buffer,
+              unpacked.payload.byteOffset,
+              unpacked.payload.byteLength
+            );
+            resolve({
+              startFileIndex: view.getUint32(0, false),
+              startChunkIndex: view.getUint32(4, false),
+            });
+          } else {
+            resolve({ startFileIndex: 0, startChunkIndex: 0 });
+          }
         }
       };
 
@@ -316,9 +389,6 @@ export class FileTransferService {
     });
   }
 
-  /**
-   * SENDER: Waits for recipient to confirm all files have been received and verified.
-   */
   private async waitForCompletionAck(timeoutMs: number = 15000): Promise<void> {
     return new Promise((resolve) => {
       let timeoutId: any = null;
@@ -358,51 +428,97 @@ export class FileTransferService {
   }
 
   /**
-   * SENDER: Streams files with 4-chunk read-ahead prefetching and multi-lane striping.
+   * SENDER: Streams files with 4-chunk read-ahead, multi-lane striping, and pause/resume.
    */
   public async sendFiles(
     files: File[],
     onProgress: ProgressCallback
   ): Promise<void> {
     this.isCancelled = false;
+    this.isPaused = false;
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
-    let totalBytesTransferred = 0;
-    const startTime = Date.now();
-    let lastMetricsTime = startTime;
-    let lastBytesSample = 0;
-    let currentSpeedBps = 0;
     const chunkSize = this.getEffectiveChunkSize();
     const wakeLock = await this.acquireWakeLock();
 
-    try {
-      onProgress({
-        currentFileIndex: 0,
-        currentFileName: files[0]?.name || 'Files',
-        currentFileBytesTransferred: 0,
-        currentFileSize: files[0]?.size || 0,
-        totalFiles: files.length,
-        totalBytesTransferred: 0,
-        totalBytes,
-        speedBps: 0,
-        averageSpeedBps: 0,
-        etaSeconds: null,
-        status: 'TRANSFERRING',
-        activeLanes: this.lanes.filter(isLaneOpen).length,
-      });
+    let latestSnapshot: TransferProgress = {
+      currentFileIndex: 0,
+      currentFileName: files[0]?.name || 'Files',
+      currentFileBytesTransferred: 0,
+      currentFileSize: files[0]?.size || 0,
+      totalFiles: files.length,
+      totalBytesTransferred: 0,
+      totalBytes,
+      speedBps: 0,
+      averageSpeedBps: 0,
+      etaSeconds: null,
+      status: 'TRANSFERRING',
+      activeLanes: this.lanes.filter(isLaneOpen).length,
+    };
 
-      await this.performHandshake(15000);
+    const handleControlMessage = async (event: Event) => {
+      const msgEvent = event as MessageEvent;
+      let rawData = msgEvent.data;
+      if (typeof rawData === 'string') return;
+      if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+        rawData = await rawData.arrayBuffer();
+      }
+      const unpacked = unpackPacket(rawData);
+      if (!unpacked) return;
+      if (unpacked.type === PacketType.PAUSE) {
+        this.pause(false);
+      } else if (unpacked.type === PacketType.RESUME) {
+        this.resume(false);
+      } else if (unpacked.type === PacketType.CANCEL) {
+        this.isCancelled = true;
+        this.resume(false);
+      }
+    };
+
+    this.onPauseStateChange = (paused) => {
+      latestSnapshot = {
+        ...latestSnapshot,
+        status: paused ? 'PAUSED' : 'TRANSFERRING',
+        speedBps: paused ? 0 : latestSnapshot.speedBps,
+      };
+      onProgress(latestSnapshot);
+    };
+
+    for (const lane of this.lanes) {
+      lane.addEventListener('message', handleControlMessage);
+    }
+
+    try {
+      onProgress(latestSnapshot);
+
+      const { startFileIndex, startChunkIndex } = await this.performHandshake(chunkSize, 15000);
+
+      let totalBytesTransferred = 0;
+      for (let i = 0; i < Math.min(startFileIndex, files.length); i++) {
+        totalBytesTransferred += files[i]!.size;
+      }
+
+      const startTime = Date.now();
+      let lastMetricsTime = startTime;
+      let sessionStartOffset = totalBytesTransferred;
+      if (startFileIndex < files.length && startChunkIndex > 0) {
+        const resumeBytes = Math.min(files[startFileIndex]!.size, startChunkIndex * chunkSize);
+        totalBytesTransferred += resumeBytes;
+        sessionStartOffset += resumeBytes;
+      }
+      let lastBytesSample = totalBytesTransferred;
+      let currentSpeedBps = 0;
 
       const PREFETCH_WINDOW = 4;
 
-      for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+      for (let fileIndex = startFileIndex; fileIndex < files.length; fileIndex++) {
         if (this.isCancelled) throw new Error('Transfer cancelled by user');
 
         const file = files[fileIndex]!;
         const totalChunks = Math.ceil(file.size / chunkSize) || 1;
-        let fileBytesTransferred = 0;
+        const firstChunk = fileIndex === startFileIndex ? Math.min(startChunkIndex, totalChunks) : 0;
+        let fileBytesTransferred = Math.min(file.size, firstChunk * chunkSize);
         let shouldTryCompress = isCompressibleFile(file.name, file.type);
 
-        // Sliding read-ahead queue keeps SSD/disk reads overlapping with network I/O
         const prefetchQueue = new Map<number, Promise<ArrayBuffer>>();
         const scheduleRead = (idx: number) => {
           if (idx >= totalChunks || prefetchQueue.has(idx)) return;
@@ -411,11 +527,12 @@ export class FileTransferService {
           prefetchQueue.set(idx, file.slice(start, end).arrayBuffer());
         };
 
-        for (let p = 0; p < Math.min(PREFETCH_WINDOW, totalChunks); p++) {
+        for (let p = firstChunk; p < Math.min(firstChunk + PREFETCH_WINDOW, totalChunks); p++) {
           scheduleRead(p);
         }
 
-        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        for (let chunkIndex = firstChunk; chunkIndex < totalChunks; chunkIndex++) {
+          await this.waitWhilePaused();
           if (this.isCancelled) throw new Error('Transfer cancelled by user');
 
           const chunkBuffer = await prefetchQueue.get(chunkIndex)!;
@@ -432,7 +549,6 @@ export class FileTransferService {
               finalPayload = compressed;
               flags = 0x01;
             } else {
-              // Stop spending CPU immediately if chunk 0 doesn't compress >= 12%
               shouldTryCompress = false;
             }
           }
@@ -464,15 +580,16 @@ export class FileTransferService {
               Math.max(0, fileBytesTransferred - totalBuffered)
             );
 
-            const bytesDiff = actualTransferred - lastBytesSample;
-            const instantaneousSpeed = Math.max(0, bytesDiff / (elapsedSinceMetrics || 0.001));
+            const bytesDiff = Math.max(0, actualTransferred - lastBytesSample);
+            const instantaneousSpeed = bytesDiff / (elapsedSinceMetrics || 0.001);
             currentSpeedBps =
               currentSpeedBps === 0
                 ? instantaneousSpeed
                 : currentSpeedBps * 0.65 + instantaneousSpeed * 0.35;
 
             const totalElapsedSec = Math.max(0.001, (now - startTime) / 1000);
-            const averageSpeedBps = actualTransferred / totalElapsedSec;
+            const sessionMoved = Math.max(0, actualTransferred - sessionStartOffset);
+            const averageSpeedBps = sessionMoved / totalElapsedSec;
 
             lastMetricsTime = now;
             lastBytesSample = actualTransferred;
@@ -480,7 +597,7 @@ export class FileTransferService {
             const remainingBytes = Math.max(0, totalBytes - actualTransferred);
             const eta = currentSpeedBps > 0 ? remainingBytes / currentSpeedBps : null;
 
-            onProgress({
+            latestSnapshot = {
               currentFileIndex: fileIndex,
               currentFileName: file.name,
               currentFileBytesTransferred: actualFileTransferred,
@@ -488,16 +605,16 @@ export class FileTransferService {
               totalFiles: files.length,
               totalBytesTransferred: actualTransferred,
               totalBytes,
-              speedBps: currentSpeedBps,
+              speedBps: this.isPaused ? 0 : currentSpeedBps,
               averageSpeedBps,
               etaSeconds: eta,
-              status: 'TRANSFERRING',
+              status: this.isPaused ? 'PAUSED' : 'TRANSFERRING',
               activeLanes: this.lanes.filter(isLaneOpen).length,
-            });
+            };
+            onProgress(latestSnapshot);
           }
         }
 
-        // Wait for all lanes to drain before emitting END_FILE on primary lane
         await Promise.all(this.lanes.map((lane) => this.waitForLaneDrain(lane)));
 
         const endPacket = packChunk(PacketType.END_FILE, fileIndex, totalChunks, new Uint8Array(0));
@@ -505,7 +622,7 @@ export class FileTransferService {
       }
 
       const finalElapsed = Math.max(0.001, (Date.now() - startTime) / 1000);
-      const avgSpeed = totalBytes / finalElapsed;
+      const avgSpeed = Math.max(0, totalBytes - sessionStartOffset) / finalElapsed;
 
       onProgress({
         currentFileIndex: Math.max(0, files.length - 1),
@@ -539,12 +656,18 @@ export class FileTransferService {
         activeLanes: this.lanes.filter(isLaneOpen).length,
       });
     } finally {
+      this.onPauseStateChange = undefined;
+      for (const lane of this.lanes) {
+        try {
+          lane.removeEventListener('message', handleControlMessage);
+        } catch {}
+      }
       this.releaseWakeLock(wakeLock);
     }
   }
 
   /**
-   * RECEIVER: Listens across all lanes, reassembles chunks in strict order, and streams to disk.
+   * RECEIVER: Listens across all lanes, supports resume checkpoints and pause/resume.
    */
   public async receiveFiles(
     manifest: TransferManifest,
@@ -557,16 +680,22 @@ export class FileTransferService {
     ) => void
   ): Promise<void> {
     this.isCancelled = false;
+    this.isPaused = false;
 
-    if (manifest.totalFiles === 0) {
+    const alreadyCompleted = Math.min(
+      this.options.alreadyCompletedFiles || 0,
+      manifest.totalFiles
+    );
+
+    if (manifest.totalFiles === 0 || alreadyCompleted >= manifest.totalFiles) {
       onProgress({
-        currentFileIndex: 0,
-        currentFileName: '',
-        currentFileBytesTransferred: 0,
-        currentFileSize: 0,
-        totalFiles: 0,
-        totalBytesTransferred: 0,
-        totalBytes: 0,
+        currentFileIndex: Math.max(0, manifest.totalFiles - 1),
+        currentFileName: manifest.files[manifest.totalFiles - 1]?.name || '',
+        currentFileBytesTransferred: manifest.files[manifest.totalFiles - 1]?.size || 0,
+        currentFileSize: manifest.files[manifest.totalFiles - 1]?.size || 0,
+        totalFiles: manifest.totalFiles,
+        totalBytesTransferred: manifest.totalBytes,
+        totalBytes: manifest.totalBytes,
         speedBps: 0,
         averageSpeedBps: 0,
         etaSeconds: 0,
@@ -576,35 +705,43 @@ export class FileTransferService {
     }
 
     let totalBytesReceived = 0;
-    let completedFilesCount = 0;
+    for (let i = 0; i < alreadyCompleted; i++) {
+      totalBytesReceived += manifest.files[i]?.size || 0;
+    }
+    let completedFilesCount = alreadyCompleted;
     const fileStates = new Map<number, FileReceiveState>();
     const startTime = Date.now();
     let lastMetricsTime = startTime;
-    let lastBytesSample = 0;
+    let lastBytesSample = totalBytesReceived;
+    let sessionStartOffset = totalBytesReceived;
     let currentSpeedBps = 0;
     let activeStorageMode: StorageMode | undefined;
+    let resumePlanPromise: Promise<{ startFileIndex: number; startChunkIndex: number }> | null = null;
     const wakeLock = await this.acquireWakeLock();
 
-    onProgress({
-      currentFileIndex: 0,
-      currentFileName: manifest.files[0]?.name || 'Files',
+    let latestSnapshot: TransferProgress = {
+      currentFileIndex: alreadyCompleted,
+      currentFileName: manifest.files[alreadyCompleted]?.name || 'Files',
       currentFileBytesTransferred: 0,
-      currentFileSize: manifest.files[0]?.size || 0,
+      currentFileSize: manifest.files[alreadyCompleted]?.size || 0,
       totalFiles: manifest.totalFiles,
-      totalBytesTransferred: 0,
+      totalBytesTransferred: totalBytesReceived,
       totalBytes: manifest.totalBytes,
       speedBps: 0,
       averageSpeedBps: 0,
       etaSeconds: null,
       status: 'TRANSFERRING',
       activeLanes: this.lanes.filter(isLaneOpen).length,
-    });
+    };
+
+    onProgress(latestSnapshot);
 
     return new Promise((resolve, reject) => {
       let settled = false;
 
       const cleanupAll = () => {
         this.onLaneAdded = undefined;
+        this.onPauseStateChange = undefined;
         this.releaseWakeLock(wakeLock);
         for (const lane of this.lanes) {
           try {
@@ -614,28 +751,74 @@ export class FileTransferService {
         }
       };
 
-      const failAndCleanup = async (err: Error) => {
+      this.onPauseStateChange = (paused) => {
+        latestSnapshot = {
+          ...latestSnapshot,
+          status: paused ? 'PAUSED' : 'TRANSFERRING',
+          speedBps: paused ? 0 : latestSnapshot.speedBps,
+        };
+        onProgress(latestSnapshot);
+      };
+
+      const failAndCleanup = async (err: Error, preserveResumeTemp = false) => {
         if (settled) return;
         settled = true;
         cleanupAll();
         for (const state of fileStates.values()) {
           try {
             const sink = await state.sinkPromise;
-            await sink.abort?.();
+            if (preserveResumeTemp && sink.tempId && sink.flushAndKeep) {
+              const flushedBytes = await sink.flushAndKeep();
+              if (flushedBytes > 0) {
+                saveResumeCheckpoint({
+                  fingerprint: state.fingerprint,
+                  tempId: sink.tempId,
+                  bytesWritten: flushedBytes,
+                  updatedAt: Date.now(),
+                });
+              }
+            } else {
+              await sink.abort?.(false);
+              clearResumeCheckpoint(state.fingerprint);
+            }
           } catch {}
         }
         reject(err);
       };
 
-      const getOrCreateFileState = (fileIndex: number, fileMeta: FileMetadata): FileReceiveState => {
+      const getOrCreateFileState = (
+        fileIndex: number,
+        fileMeta: FileMetadata,
+        resumeInfo?: { tempId: string; byteOffset: number; startChunkIndex: number }
+      ): FileReceiveState => {
         let state = fileStates.get(fileIndex);
         if (!state) {
+          const fingerprint = buildFileFingerprint(
+            fileMeta.name,
+            fileMeta.size,
+            fileMeta.lastModified
+          );
+
           const sinkPromise = createFileSink(
             fileMeta.name,
             fileMeta.type,
             fileMeta.size,
             this.options.directSavePlan,
-            fileMeta.path
+            fileMeta.path,
+            {
+              resumeTempId: resumeInfo?.tempId,
+              resumeByteOffset: resumeInfo?.byteOffset,
+              onBatchFlushed: (flushedBytes, tempId) => {
+                if (tempId && flushedBytes > 0) {
+                  saveResumeCheckpoint({
+                    fingerprint,
+                    tempId,
+                    bytesWritten: flushedBytes,
+                    updatedAt: Date.now(),
+                  });
+                }
+              },
+            }
           ).then((sink) => {
             state!.storageMode = sink.storageMode;
             activeStorageMode = sink.storageMode;
@@ -644,10 +827,11 @@ export class FileTransferService {
 
           state = {
             fileMeta,
+            fingerprint,
             sinkPromise,
             pendingChunks: new Map(),
-            nextChunkIndex: 0,
-            bytesWritten: 0,
+            nextChunkIndex: resumeInfo?.startChunkIndex || 0,
+            bytesWritten: resumeInfo?.byteOffset || 0,
             expectedTotalChunks: null,
             writeChain: Promise.resolve(),
             finalized: false,
@@ -657,18 +841,53 @@ export class FileTransferService {
         return state;
       };
 
+      const computeResumePlanOnce = (senderChunkSize: number) => {
+        if (resumePlanPromise) return resumePlanPromise;
+        resumePlanPromise = (async () => {
+          if (!this.options.directSavePlan && alreadyCompleted < manifest.totalFiles) {
+            const targetMeta = manifest.files[alreadyCompleted]!;
+            if (targetMeta.size >= 10 * 1024 * 1024) {
+              const fp = buildFileFingerprint(
+                targetMeta.name,
+                targetMeta.size,
+                targetMeta.lastModified
+              );
+              const found = await findValidOpfsResume(fp);
+              if (found && found.bytesWritten > 0 && senderChunkSize > 0) {
+                const startChunkIndex = Math.floor(found.bytesWritten / senderChunkSize);
+                const alignedBytes = startChunkIndex * senderChunkSize;
+                if (startChunkIndex > 0 && alignedBytes < targetMeta.size) {
+                  getOrCreateFileState(alreadyCompleted, targetMeta, {
+                    tempId: found.tempId,
+                    byteOffset: alignedBytes,
+                    startChunkIndex,
+                  });
+                  totalBytesReceived += alignedBytes;
+                  lastBytesSample = totalBytesReceived;
+                  sessionStartOffset = totalBytesReceived;
+                  return { startFileIndex: alreadyCompleted, startChunkIndex };
+                }
+              }
+            }
+          }
+          return { startFileIndex: alreadyCompleted, startChunkIndex: 0 };
+        })();
+        return resumePlanPromise;
+      };
+
       const emitMetrics = (fileIndex: number, fileMeta: FileMetadata, fileBytes: number, force = false) => {
         const now = Date.now();
         const elapsed = (now - lastMetricsTime) / 1000;
         if (!force && elapsed < 0.2) return;
 
-        const bytesDiff = totalBytesReceived - lastBytesSample;
-        const instSpeed = Math.max(0, bytesDiff / (elapsed || 0.001));
+        const bytesDiff = Math.max(0, totalBytesReceived - lastBytesSample);
+        const instSpeed = bytesDiff / (elapsed || 0.001);
         currentSpeedBps =
           currentSpeedBps === 0
             ? instSpeed
             : currentSpeedBps * 0.65 + instSpeed * 0.35;
-        const averageSpeedBps = totalBytesReceived / Math.max(0.001, (now - startTime) / 1000);
+        const sessionMoved = Math.max(0, totalBytesReceived - sessionStartOffset);
+        const averageSpeedBps = sessionMoved / Math.max(0.001, (now - startTime) / 1000);
 
         lastMetricsTime = now;
         lastBytesSample = totalBytesReceived;
@@ -676,7 +895,7 @@ export class FileTransferService {
         const remaining = Math.max(0, manifest.totalBytes - totalBytesReceived);
         const eta = currentSpeedBps > 0 ? remaining / currentSpeedBps : null;
 
-        onProgress({
+        latestSnapshot = {
           currentFileIndex: fileIndex,
           currentFileName: fileMeta.name,
           currentFileBytesTransferred: fileBytes,
@@ -684,13 +903,14 @@ export class FileTransferService {
           totalFiles: manifest.totalFiles,
           totalBytesTransferred: totalBytesReceived,
           totalBytes: manifest.totalBytes,
-          speedBps: currentSpeedBps,
+          speedBps: this.isPaused ? 0 : currentSpeedBps,
           averageSpeedBps,
           etaSeconds: eta,
-          status: 'TRANSFERRING',
+          status: this.isPaused ? 'PAUSED' : 'TRANSFERRING',
           activeLanes: this.lanes.filter(isLaneOpen).length,
           storageMode: activeStorageMode,
-        });
+        };
+        onProgress(latestSnapshot);
       };
 
       const scheduleDrain = (fileIndex: number, state: FileReceiveState) => {
@@ -718,6 +938,7 @@ export class FileTransferService {
           ) {
             state.finalized = true;
             const combinedBlob = await sink.close();
+            clearResumeCheckpoint(state.fingerprint);
             fileStates.delete(fileIndex);
 
             if (state.fileMeta.sha256) {
@@ -738,7 +959,7 @@ export class FileTransferService {
 
               const computed = await computeFileSHA256(combinedBlob);
               if (computed.toLowerCase() !== state.fileMeta.sha256.toLowerCase()) {
-                await failAndCleanup(new Error(`Integrity check failed for ${state.fileMeta.name}`));
+                await failAndCleanup(new Error(`Integrity check failed for ${state.fileMeta.name}`), false);
                 return;
               }
             }
@@ -753,7 +974,7 @@ export class FileTransferService {
               } catch {}
 
               const totalElapsedSec = Math.max(0.001, (Date.now() - startTime) / 1000);
-              const avgSpeed = manifest.totalBytes / totalElapsedSec;
+              const avgSpeed = Math.max(0, manifest.totalBytes - sessionStartOffset) / totalElapsedSec;
 
               settled = true;
               cleanupAll();
@@ -776,14 +997,14 @@ export class FileTransferService {
             }
           }
         }).catch((err) => {
-          failAndCleanup(err instanceof Error ? err : new Error(String(err)));
+          failAndCleanup(err instanceof Error ? err : new Error(String(err)), true);
         });
       };
 
       const handleMessage = async (event: Event) => {
         if (settled) return;
         if (this.isCancelled) {
-          await failAndCleanup(new Error('Transfer cancelled by user'));
+          await failAndCleanup(new Error('Transfer cancelled by user'), false);
           return;
         }
 
@@ -798,15 +1019,40 @@ export class FileTransferService {
         if (!unpacked) return;
 
         if (unpacked.type === PacketType.HANDSHAKE_PROBE) {
-          const ack = packChunk(PacketType.HANDSHAKE_ACK, 0, 0, new Uint8Array(0));
+          const senderChunkSize =
+            unpacked.payload.byteLength >= 4
+              ? new DataView(
+                  unpacked.payload.buffer,
+                  unpacked.payload.byteOffset,
+                  unpacked.payload.byteLength
+                ).getUint32(0, false)
+              : DEFAULT_CHUNK_SIZE;
+
+          const plan = await computeResumePlanOnce(senderChunkSize);
+          const ackPayload = new Uint8Array(8);
+          const ackView = new DataView(ackPayload.buffer);
+          ackView.setUint32(0, plan.startFileIndex, false);
+          ackView.setUint32(4, plan.startChunkIndex, false);
+
+          const ack = packChunk(PacketType.HANDSHAKE_ACK, 0, 0, ackPayload);
           try {
             this.lanes[0]?.send(ack.buffer as ArrayBuffer);
           } catch {}
           return;
         }
 
+        if (unpacked.type === PacketType.PAUSE) {
+          this.pause(false);
+          return;
+        }
+
+        if (unpacked.type === PacketType.RESUME) {
+          this.resume(false);
+          return;
+        }
+
         if (unpacked.type === PacketType.CANCEL) {
-          await failAndCleanup(new Error('Transfer cancelled by sender'));
+          await failAndCleanup(new Error('Transfer cancelled by sender'), false);
           return;
         }
 
@@ -816,7 +1062,6 @@ export class FileTransferService {
         const state = getOrCreateFileState(unpacked.fileIndex, fileMeta);
 
         if (unpacked.type === PacketType.FILE_CHUNK) {
-          // Copy slice out of packet buffer immediately so concurrent decompression is isolated
           const rawPayload = unpacked.payload;
           const decompressedPromise = (unpacked.flags & 0x01)
             ? decompressChunk(rawPayload)
@@ -834,7 +1079,7 @@ export class FileTransferService {
         if (settled) return;
         const anyOpen = this.lanes.some(isLaneOpen);
         if (!anyOpen && completedFilesCount < manifest.totalFiles) {
-          failAndCleanup(new Error('Channel closed before file transfer finished'));
+          failAndCleanup(new Error('Channel closed before file transfer finished'), true);
         }
       };
 
@@ -851,9 +1096,6 @@ export class FileTransferService {
     });
   }
 
-  /**
-   * Triggers download of received Blob to user's device
-   */
   public static triggerDownload(blob: Blob, originalName: string): void {
     const safeName = sanitizeFileName(originalName);
     const url = URL.createObjectURL(blob);
@@ -868,6 +1110,7 @@ export class FileTransferService {
 
   public cancel(): void {
     this.isCancelled = true;
+    this.resume(false);
     try {
       const cancelPacket = packChunk(PacketType.CANCEL, 0, 0, new Uint8Array(0));
       const primary = this.lanes[0];
